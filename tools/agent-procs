@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""agent-procs: find and stop only the processes this agent session started.
+
+  agent-procs list [--json] [--session VALUE]
+  agent-procs stop [--dry-run] [--grace 3] [--session VALUE] [PID...]
+
+A process belongs to the session when:
+  env   its environment carries the session key (first set of
+        T3CODE_THREAD_ID, CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID,
+        ANTIGRAVITY_CONVERSATION_ID), or
+  tree  its environment is unreadable (macOS hides it for SIP platform
+        binaries such as /bin/sleep) and it runs below a tool shell of this
+        session's agent process, or
+  cwd   it is orphaned, its environment is unreadable and its cwd lies in this
+        session's own worktree (.t3worktrees/.tix-wt/.worktrees). Listed only;
+        stopped only when named by PID.
+Never included: the agent processes themselves (claude, codex, agy, T3/S3
+server, their MCP servers and helpers), this command, its shell and ancestors,
+and any process whose readable environment lacks the key.
+Environment values are never printed. macOS only (ps -E, lsof). stdlib only.
+"""
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+KEYS = ("T3CODE_THREAD_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID")
+AGENT_NAMES = {"claude", "codex", "agy", "antigravity", "gemini", "opencode",
+               "cursor-agent", "vibe", "vibe-acp", "vibe-app-server"}
+AGENT_MARKERS = ("@anthropic-ai/claude-code", "claude-code/cli", "@openai/codex",
+                 "codex app-server", "agy acp", "S3 Code", "T3 Code", "t3code",
+                 "s3code", "Antigravity.app")
+WRAPPERS = {"sh", "bash", "zsh", "dash", "fish", "sandbox-exec", "env"}
+WORKTREE_MARKERS = ("/.t3worktrees/", "/.tix-wt/", "/.worktrees/")
+CMD_WIDTH = 120
+C_ENV = dict(os.environ, LC_ALL="C", LANG="C")
+
+
+def run(cmd, timeout=10):
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           env=C_ENV, timeout=timeout)
+        return r.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def session_key(override):
+    if override:
+        return None, override
+    for k in KEYS:
+        v = os.environ.get(k)
+        if v:
+            return k, v
+    return None, None
+
+
+def snapshot():
+    """pid -> {ppid, pgid, start, cmd, env (str or None)}."""
+    procs = {}
+    lstart_re = re.compile(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\w{3} \w{3} +\d+ [\d:]{8} \d{4})\s(.*)$")
+    for line in run(["ps", "-axww", "-o", "pid=,ppid=,pgid=,lstart=,command="]).splitlines():
+        m = lstart_re.match(line)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        procs[pid] = {"ppid": int(m.group(2)), "pgid": int(m.group(3)),
+                      "start": m.group(4), "cmd": m.group(5).strip(), "env": None}
+    for line in run(["ps", "-axww", "-E", "-o", "pid=,command="]).splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        p = procs.get(int(parts[0]))
+        if p is None:
+            continue
+        full = parts[1].strip()
+        # ps -E appends the environment after the arguments.
+        tail = full[len(p["cmd"]):] if full.startswith(p["cmd"]) else full
+        if re.search(r"(^| )(PATH|HOME|USER|LOGNAME|TMPDIR|SHELL)=", tail):
+            p["env"] = tail
+    return procs
+
+
+def has_key(envtail, value):
+    for k in KEYS:
+        if re.search(r"(^| )" + k + "=" + re.escape(value) + r"( |$)", envtail):
+            return k
+    return None
+
+
+def base(cmd):
+    first = cmd.split(" ", 1)[0]
+    return os.path.basename(first).lstrip("-")
+
+
+def is_agent(cmd):
+    if base(cmd) in AGENT_NAMES:
+        return True
+    head = cmd[:400]
+    if any(m in head for m in AGENT_MARKERS):
+        return True
+    # node/bun running a provider CLI: node /path/to/claude ..., node .../codex
+    if base(cmd) in ("node", "bun", "deno"):
+        args = cmd.split()
+        if len(args) > 1 and os.path.basename(args[1]) in AGENT_NAMES:
+            return True
+    return False
+
+
+def ancestors(procs, pid):
+    out = []
+    seen = set()
+    while pid in procs and pid not in seen and pid > 1:
+        seen.add(pid)
+        out.append(pid)
+        pid = procs[pid]["ppid"]
+    return out
+
+
+def lsof_fields(args, pids):
+    """Run lsof -F pn for pids, return pid -> [n values]."""
+    out = {}
+    if not pids:
+        return out
+    text = run(["lsof", "-nP"] + args + ["-a", "-p", ",".join(str(p) for p in sorted(pids)), "-Fpn"], timeout=20)
+    cur = None
+    for line in text.splitlines():
+        if line.startswith("p"):
+            cur = int(line[1:])
+        elif line.startswith("n") and cur is not None:
+            out.setdefault(cur, []).append(line[1:])
+    return out
+
+
+def start_ts(start):
+    try:
+        return time.mktime(time.strptime(start, "%a %b %d %H:%M:%S %Y"))
+    except ValueError:
+        return None
+
+
+def fmt_age(start):
+    t = start_ts(start)
+    if t is None:
+        return "?"
+    s = max(0, int(time.time() - t))
+    if s < 60:
+        return "%ds" % s
+    if s < 3600:
+        return "%dm" % (s // 60)
+    if s < 86400:
+        return "%dh%02dm" % (s // 3600, s % 3600 // 60)
+    return "%dd%02dh" % (s // 86400, s % 86400 // 3600)
+
+
+def collect(override):
+    keyname, value = session_key(override)
+    if not value:
+        return None, None, [], None
+    procs = snapshot()
+    me = os.getpid()
+    mine = set(ancestors(procs, me))  # this process, its shell, its ancestors
+    mine.add(me)
+    # This command's own children (ps, lsof) and its pipeline siblings.
+    parent = procs.get(me, {}).get("ppid", os.getppid())
+    my_pgid = procs.get(me, {}).get("pgid", os.getpgrp())
+    my_start = start_ts(procs.get(me, {}).get("start", ""))
+    for pid, p in procs.items():
+        if p["ppid"] == me:
+            mine.add(pid)
+        elif p["ppid"] == parent and p["pgid"] == my_pgid and my_start is not None:
+            t = start_ts(p["start"])
+            if t is not None and abs(t - my_start) <= 1:  # same pipeline
+                mine.add(pid)
+    # Agent processes of this session: agent-shaped ancestors, plus CLAUDE_PID.
+    own_value = any(os.environ.get(k) == value for k in KEYS)
+    session_agents = set()
+    if own_value:
+        session_agents = {a for a in ancestors(procs, me) if is_agent(procs[a]["cmd"])}
+        cp = os.environ.get("CLAUDE_PID", "")
+        if cp.isdigit() and int(cp) in procs:
+            session_agents.add(int(cp))
+    agent_cwd = None
+    if session_agents:
+        nearest = [a for a in ancestors(procs, me) if a in session_agents]
+        a = nearest[0] if nearest else sorted(session_agents)[0]
+        c = lsof_fields(["-d", "cwd"], [a]).get(a)
+        agent_cwd = c[0] if c else None
+    root = agent_cwd or os.getcwd()
+
+    def placement(pid):
+        """('agent'|'session'|'other'|'orphan') by the nearest agent ancestor."""
+        chain = ancestors(procs, pid)
+        for i, a in enumerate(chain):
+            if i == 0:
+                continue
+            if is_agent(procs[a]["cmd"]):
+                if a not in session_agents:
+                    return "other"
+                direct = chain[i - 1]
+                if direct == pid or base(procs[direct]["cmd"]) not in WRAPPERS:
+                    return "agent"  # the agent's own helper / MCP server
+                return "session"
+        return "orphan"
+
+    found = []
+    cwd_candidates = []
+    for pid, p in procs.items():
+        if pid in mine or pid <= 1:
+            continue
+        if is_agent(p["cmd"]):
+            continue
+        where = placement(pid)
+        if where in ("agent", "other"):
+            continue
+        if p["env"] is not None:
+            k = has_key(p["env"], value)
+            if k:
+                found.append((pid, "env", k))
+        elif where == "session":
+            found.append((pid, "tree", keyname or "?"))
+        elif p["ppid"] == 1:
+            cwd_candidates.append(pid)
+    use_cwd = any(m in root + "/" for m in WORKTREE_MARKERS)
+    if use_cwd and cwd_candidates:
+        cwds = lsof_fields(["-d", "cwd"], cwd_candidates)
+        for pid in cwd_candidates:
+            c = (cwds.get(pid) or [""])[0]
+            if c == root or c.startswith(root.rstrip("/") + "/"):
+                found.append((pid, "cwd", "-"))
+    pids = [f[0] for f in found]
+    cwds = lsof_fields(["-d", "cwd"], pids)
+    ports = lsof_fields(["-iTCP", "-sTCP:LISTEN"], pids)
+    rows = []
+    for pid, via, k in sorted(found):
+        p = procs[pid]
+        cmd = p["cmd"]
+        first = cmd.split(" ", 1)
+        if first[0].startswith("/"):  # shorten the program path to its name
+            cmd = " ".join([os.path.basename(first[0])] + first[1:])
+        rows.append({
+            "pid": pid, "ppid": p["ppid"], "via": via, "key": k,
+            "age": fmt_age(p["start"]), "start": p["start"],
+            "cwd": (cwds.get(pid) or [""])[0],
+            "ports": sorted({int(a.rsplit(":", 1)[1]) for a in ports.get(pid, [])
+                             if a.rsplit(":", 1)[-1].isdigit()}),
+            "command": cmd if len(cmd) <= CMD_WIDTH else cmd[:CMD_WIDTH - 3] + "...",
+        })
+    return keyname, value, rows, root
+
+
+def compose_reminder(root):
+    if not root:
+        return []
+    text = run(["docker", "compose", "ls", "--format", "json"], timeout=8)
+    try:
+        projects = json.loads(text) if text.strip() else []
+    except ValueError:
+        return []
+    out = []
+    r = root.rstrip("/") + "/"
+    for pr in projects or []:
+        files = [f.strip() for f in str(pr.get("ConfigFiles", "")).split(",") if f.strip()]
+        if any(f.startswith(r) for f in files):
+            out.append("%s (%s; %s)" % (pr.get("Name"), pr.get("Status"), ", ".join(files)))
+    return out
+
+
+def no_key():
+    print("agent-procs: no session key (%s) in the environment; pass --session VALUE"
+          % ", ".join(KEYS), file=sys.stderr)
+    return 2
+
+
+def print_table(keyname, rows):
+    label = keyname or "--session"
+    if not rows:
+        print("no processes found for this session (key %s)" % label)
+        return
+    print("session key: %s; %d process(es)" % (label, len(rows)))
+    print("%-7s %-4s %-7s %-12s %-40s %s" % ("PID", "VIA", "AGE", "PORTS", "CWD", "COMMAND"))
+    for r in rows:
+        ports = ",".join(str(x) for x in r["ports"]) or "-"
+        cwd = r["cwd"] or "-"
+        if len(cwd) > 40:
+            cwd = "..." + cwd[-37:]
+        print("%-7d %-4s %-7s %-12s %-40s %s" % (r["pid"], r["via"], r["age"], ports, cwd, r["command"]))
+    if any(r["via"] == "cwd" for r in rows):
+        print("note: VIA cwd rows are only stopped when named by PID")
+
+
+def cmd_list(a):
+    keyname, value, rows, root = collect(a.session)
+    if value is None:
+        return no_key()
+    if a.json:
+        print(json.dumps({"key": keyname or "--session", "root": root, "processes": rows,
+                          "compose": compose_reminder(root)}, indent=2))
+    else:
+        print_table(keyname, rows)
+        for c in compose_reminder(root):
+            print("reminder: docker compose project from this session's folder still up: %s "
+                  "(not stopped; run `docker compose -p NAME down` if you started it)" % c)
+    return 0
+
+
+def alive(pid, start):
+    out = run(["ps", "-o", "lstart=", "-p", str(pid)]).strip()
+    return bool(out) and out == start
+
+
+def cmd_stop(a):
+    keyname, value, rows, root = collect(a.session)
+    if value is None:
+        return no_key()
+    by_pid = {r["pid"]: r for r in rows}
+    if a.pids:
+        refused = [p for p in a.pids if p not in by_pid]
+        if refused:
+            print("refused: %s not started by this session (not in `agent-procs list`); nothing stopped"
+                  % ", ".join(str(p) for p in refused), file=sys.stderr)
+            return 3
+        targets = [by_pid[p] for p in a.pids]
+    else:
+        targets = [r for r in rows if r["via"] != "cwd"]
+    if not targets:
+        print("nothing to stop for this session")
+    else:
+        for r in targets:
+            print("%s TERM %d  %s" % ("would send" if a.dry_run else "sending", r["pid"], r["command"]))
+    if targets and not a.dry_run:
+        for r in targets:
+            try:
+                os.kill(r["pid"], signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except PermissionError as e:
+                print("cannot signal %d: %s" % (r["pid"], e), file=sys.stderr)
+        deadline = time.time() + max(0.0, a.grace)
+        left = list(targets)
+        while left and time.time() < deadline:
+            time.sleep(0.2)
+            left = [r for r in left if alive(r["pid"], r["start"])]
+        for r in left:
+            if alive(r["pid"], r["start"]):
+                print("sending KILL %d (still running after %.1fs)" % (r["pid"], a.grace))
+                try:
+                    os.kill(r["pid"], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        time.sleep(0.2)
+        still = [r["pid"] for r in targets if alive(r["pid"], r["start"])]
+        print("stopped %d of %d%s" % (len(targets) - len(still), len(targets),
+                                      ("; still running: %s" % still) if still else ""))
+    skipped = [r for r in rows if r["via"] == "cwd" and r not in targets]
+    for r in skipped:
+        print("not stopped (cwd match only, name the PID to stop it): %d  %s" % (r["pid"], r["command"]))
+    for c in compose_reminder(root):
+        print("reminder: docker compose project from this session's folder still up: %s "
+              "(not stopped; run `docker compose -p NAME down` if you started it)" % c)
+    return 1 if (targets and not a.dry_run and still) else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="agent-procs", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd")
+    pl = sub.add_parser("list", help="list processes started by this session")
+    pl.add_argument("--json", action="store_true")
+    pl.add_argument("--session", metavar="VALUE", help="session key value to match instead of the env")
+    ps_ = sub.add_parser("stop", help="SIGTERM, wait, SIGKILL this session's processes")
+    ps_.add_argument("--dry-run", "-n", action="store_true")
+    ps_.add_argument("--grace", type=float, default=3.0, help="seconds between TERM and KILL (default 3)")
+    ps_.add_argument("--session", metavar="VALUE", help="session key value to match instead of the env")
+    ps_.add_argument("pids", nargs="*", type=int, metavar="PID")
+    a = ap.parse_args()
+    if a.cmd == "list":
+        return cmd_list(a)
+    if a.cmd == "stop":
+        return cmd_stop(a)
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
