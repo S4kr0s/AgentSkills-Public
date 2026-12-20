@@ -1,6 +1,6 @@
 ---
 name: council
-description: Ask a council of three strong delegate models from different providers (Gemini, Claude and GPT, one strong current model each) to review or give feedback on the request, then summarize, fix and re-review until they are satisfied. Use whenever the user's prompt contains the word "council" (for example "council review this", "ask the council", "with council").
+description: Ask a council of three strong delegate models from different providers (Gemini, Claude and GPT, one strong current model each) to review or give feedback on the request, then summarize, fix and re-review until they are satisfied. Use whenever the user's prompt contains the word "council" (for example "council review this", "ask the council", "with council"), also with models named next to it ("council with opus and gpt-6.3-astra").
 ---
 
 # Council
@@ -11,7 +11,13 @@ Get three independent opinions on the request from strong models of different pr
 
 One delegate per provider: Gemini (Antigravity), Claude and GPT (Codex). For each, pick that provider's strongest current model; do not hard-code a version from memory, model names change.
 
-- **GPT (Codex):** the strongest GPT model offered (for example `gpt-6.3-astra`), reasoning effort `medium`, unless the user names another.
+**Models the user names.** If the request names models or providers next to the trigger word ("council with opus and gpt-6.3-astra", "council, only gemini and gpt"), use those: a named model replaces that provider's default, and naming only some providers limits the council to them. Match each name to an id the harness or CLI lists. If a name matches nothing, ask instead of guessing.
+
+**Newer models first.** Before you start any delegate, check every model you are about to use, named or default, against what its provider offers now (`orchestrator_capabilities`, `agy models`, Codex's or Claude's model list). If a newer iteration of that model's family exists (for example `gpt-6.4` while the council would run `gpt-6.3-astra`), start nothing: tell the user which model is outdated and which newer one is available, and ask them to switch to it (and to update the defaults below). Never swap a model silently. If the user then keeps the older model on purpose, run with it.
+
+Defaults when the user names none:
+
+- **GPT (Codex):** the strongest GPT model offered (for example `gpt-6.3-astra`), reasoning effort `medium`.
 - **Claude:** the strongest Claude model offered (the starred/favorite Opus-class one), effort `high`.
 - **Gemini (Antigravity):** the strongest Gemini model offered (the starred/favorite one), thought level `high`.
 

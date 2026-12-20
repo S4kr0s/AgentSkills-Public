@@ -28,3 +28,7 @@ ln -s "$PWD/tools/agent-procs" ~/.local/bin/agent-procs
 ```
 
 Keep `dream` and `recall` side by side: recall runs dream's transcript reader.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

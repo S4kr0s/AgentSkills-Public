@@ -18,7 +18,6 @@ Some things worth knowing when you decide:
 - **Mark how you know things.** A rule with its evidence ("confirmed by test run", "user said so", "guess, unverified") is far more useful than a bare claim, because future-you can decide whether to trust it.
 - **Details can stay in the transcripts.** The recall skill searches past sessions, so memory doesn't need to hold everything that might be useful once. Keep what future sessions need to *know up front*; leave one-off details to search.
 - **Smaller is usually better.** A memory that grows as large as the project abstracts nothing. Merge, prune, and move detail out of the injected layer instead of piling on.
-- **Unity projects:** keep memory files outside `Assets/` so Unity doesn't generate `.meta` files for them.
 
 ## Process
 
